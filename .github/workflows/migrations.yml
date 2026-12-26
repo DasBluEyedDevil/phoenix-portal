@@ -222,7 +222,7 @@ jobs:
         env:
           # Minimum aggregate Tests= for the suite. Raise this when
           # assertions are added.
-          PGTAP_TEST_FLOOR: "2260"
+          PGTAP_TEST_FLOOR: "2299"
         run: |
           set -euo pipefail
           log="${RUNNER_TEMP}/pgtap-suite.log"

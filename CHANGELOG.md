@@ -21,6 +21,7 @@
 
 ### Fixed
 
+- Mobile sync push: rows marked as legacy units are stored in m/s, mm and W, however often they are retried, and velocity loss is bounded to 0-100. Rows without a marker are stored as sent (#552). Stored rows are repaired separately: `docs/runbooks/metric-unit-repair.md`.
 - Production bundle failed at boot because of a `vendor-ui` ↔ `vendor-react` circular chunk; the build now fails on any circular chunk.
 - Collapsing the desktop sidebar (button or Ctrl/Cmd+B) crashed the app, and below 1280px the sidebar could not be expanded (both pre-existing).
 - React root errors were dropped until reload when cookie consent was given mid-session, and swallowed entirely without consent.
