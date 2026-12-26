@@ -46,8 +46,9 @@ stores rows marked 1 and negative losses.
 6. Repeat step 3. `proven_legacy`, `below_0` and `above_100` must be 0.
 
 Both functions can be run again at any time; a run with nothing to do returns
-`run_id: null`. Each run is one transaction, so an error (for example a deadlock
-with a push) changes nothing: run it again.
+`run_id: null`. Each run is one transaction, so an error changes nothing: run it
+again. `canceling statement due to lock timeout` means a push was writing one of
+the same sessions. The repair gives up after 0.5 seconds so that the push does not fail.
 
 Repaired sessions get a new `updated_at`, so phones receive them again on their
 next pull and data-sharing webhooks may send them.
@@ -58,8 +59,9 @@ next pull and data-sharing webhooks may send them.
 SELECT private.rollback_metric_repair(<run_id>);
 ```
 
-This restores the exact previous values and markers. A row that was written
-after the repair is left alone and counted under `skipped`.
+This restores the exact previous values and markers. A session pushed after the
+repair is left alone, even if the push stored the same number, and is counted
+under `skipped`.
 
 Runs are in `private.metric_repair_runs`, and values before and after are in
 `private.metric_repair_ledger`. Ledger rows are deleted with their workout or

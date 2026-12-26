@@ -26,6 +26,11 @@
 -- The writers set extra_float_digits = 1. The hosted default (0) prints a real
 -- with 6 digits, so the ledger could not restore the original value exactly.
 --
+-- They also set lock_timeout below deadlock_timeout (1s). guard_workout_tombstone
+-- takes an advisory lock after the row lock here, but before it in a session
+-- upsert, so the two can deadlock. The repair must be the one that gives up:
+-- it can be run again, while a cancelled push is a failed sync for a user.
+--
 -- Idempotent DDL; safe to re-run.
 
 BEGIN;
@@ -166,7 +171,8 @@ $inventory$;
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION private.repair_metric_units(p_apply boolean DEFAULT false)
 RETURNS jsonb
-LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' SET extra_float_digits = 1 AS $$
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' SET extra_float_digits = 1
+SET lock_timeout = '500ms' AS $$
 DECLARE
   v_inventory jsonb;
   v_run bigint;
@@ -210,7 +216,8 @@ BEGIN
       FROM src WHERE w.id = src.id
     RETURNING w.id,
       jsonb_build_object('avg_velocity_mps', src.avg_velocity_mps, 'metric_unit_version', 1) AS before,
-      jsonb_build_object('avg_velocity_mps', w.avg_velocity_mps, 'metric_unit_version', w.metric_unit_version) AS after
+      jsonb_build_object('avg_velocity_mps', w.avg_velocity_mps, 'metric_unit_version', w.metric_unit_version,
+        'child_write_token', w.child_write_token) AS after
   )
   INSERT INTO private.metric_repair_ledger (run_id, source_table, row_id, session_id, before, after)
     SELECT v_run, 'workout_sessions', upd.id, upd.id, upd.before, upd.after FROM upd;
@@ -302,7 +309,8 @@ $$;
 -- counted and left alone: it has no nearest bound.
 CREATE OR REPLACE FUNCTION private.clamp_velocity_loss(p_apply boolean DEFAULT false)
 RETURNS jsonb
-LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' SET extra_float_digits = 1 AS $$
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' SET extra_float_digits = 1
+SET lock_timeout = '500ms' AS $$
 DECLARE
   v_inventory jsonb;
   v_run bigint;
@@ -329,7 +337,7 @@ BEGIN
       FROM src WHERE w.id = src.id
     RETURNING w.id,
       jsonb_build_object('velocity_loss_pct', src.velocity_loss_pct) AS before,
-      jsonb_build_object('velocity_loss_pct', w.velocity_loss_pct) AS after
+      jsonb_build_object('velocity_loss_pct', w.velocity_loss_pct, 'child_write_token', w.child_write_token) AS after
   )
   INSERT INTO private.metric_repair_ledger (run_id, source_table, row_id, session_id, before, after)
     SELECT v_run, 'workout_sessions', upd.id, upd.id, upd.before, upd.after FROM upd;
@@ -347,10 +355,13 @@ $$;
 -- Rollback
 -- ---------------------------------------------------------------------------
 -- Restores a row only while it still holds exactly what the run wrote. A row
--- written since then (or replaced under a new id) is skipped and counted.
+-- written since then (or replaced under a new id) is skipped and counted. For a
+-- session that includes child_write_token, which every push replaces: a newer
+-- push can store the same number, typically a real loss of 0.
 CREATE OR REPLACE FUNCTION private.rollback_metric_repair(p_run_id bigint)
 RETURNS jsonb
-LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' SET extra_float_digits = 1 AS $$
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' SET extra_float_digits = 1
+SET lock_timeout = '500ms' AS $$
 DECLARE
   v_kind text;
   v_restored integer;
@@ -372,7 +383,8 @@ BEGIN
          SET velocity_loss_pct = (l.before ->> 'velocity_loss_pct')::real
         FROM private.metric_repair_ledger l
        WHERE l.run_id = p_run_id AND l.restored_at IS NULL AND l.row_id = w.id
-         AND l.after = jsonb_build_object('velocity_loss_pct', w.velocity_loss_pct)
+         AND l.after = jsonb_build_object('velocity_loss_pct', w.velocity_loss_pct,
+                                          'child_write_token', w.child_write_token)
       RETURNING w.id
     )
     UPDATE private.metric_repair_ledger l SET restored_at = now()
@@ -387,7 +399,8 @@ BEGIN
        WHERE l.run_id = p_run_id AND l.restored_at IS NULL
          AND l.source_table = 'workout_sessions' AND l.row_id = w.id
          AND l.after = jsonb_build_object('avg_velocity_mps', w.avg_velocity_mps,
-                                          'metric_unit_version', w.metric_unit_version)
+                                          'metric_unit_version', w.metric_unit_version,
+                                          'child_write_token', w.child_write_token)
       RETURNING l.source_table, l.row_id
     ), reps AS (
       UPDATE public.rep_summaries r

@@ -5,7 +5,7 @@
 BEGIN;
 CREATE EXTENSION IF NOT EXISTS pgtap WITH SCHEMA extensions;
 SET LOCAL search_path = public, extensions;
-SELECT plan(36);
+SELECT plan(39);
 
 INSERT INTO auth.users (id, email) VALUES
   ('55200000-0000-4000-8000-000000000001', 'metric-552@example.invalid');
@@ -177,11 +177,30 @@ SELECT lives_ok($$ SELECT private.rollback_metric_repair((SELECT (result->>'run_
   'the clamp rolls back on its own');
 SELECT is((SELECT array_agg(velocity_loss_pct ORDER BY id) FROM public.workout_sessions
   WHERE user_id = '55200000-0000-4000-8000-000000000001'), ARRAY[-12.3456789, 25, 140, NULL]::real[], 'loss is restored');
+
+SELECT is((SELECT count(*)::int FROM pg_proc p CROSS JOIN LATERAL unnest(p.proconfig) c
+   WHERE p.oid IN ('private.repair_metric_units(boolean)'::regprocedure, 'private.clamp_velocity_loss(boolean)'::regprocedure,
+                   'private.rollback_metric_repair(bigint)'::regprocedure)
+     AND c LIKE 'lock_timeout=%' AND split_part(c, '=', 2)::interval > '0'
+     AND split_part(c, '=', 2)::interval < current_setting('deadlock_timeout')::interval), 3,
+  'every writer gives up its lock wait before a deadlock could cancel a push');
 SELECT throws_ok('SELECT private.rollback_metric_repair(-1)', 'P0002', NULL, 'an unknown run is an error');
 
 -- Repairing after a rollback gives the same values as the first repair.
 DO $$ BEGIN PERFORM private.repair_metric_units(true); END $$;
 SELECT is_empty($$ SELECT * FROM state WHERE k <> 'r2' EXCEPT SELECT * FROM repaired $$, 'the repair can be repeated after a rollback');
+
+-- A newer push that stores the same number as the clamp is still a newer write.
+CREATE TEMP TABLE loss2 AS SELECT private.clamp_velocity_loss(true) AS result;
+DO $$ BEGIN PERFORM public.upsert_workout_session_lww(jsonb_build_array(jsonb_build_object(
+  'id', '55210000-0000-4000-8000-000000000001', 'user_id', '55200000-0000-4000-8000-000000000001',
+  'started_at', '2024-01-01', 'velocity_loss_pct', 0, 'client_updated_at', '2026-06-01',
+  'child_write_token', '55260000-0000-4000-8000-000000000001'))); END $$;
+SELECT is((SELECT private.rollback_metric_repair((result->>'run_id')::bigint) - 'run_id' FROM loss2),
+  '{"restored":1,"skipped":1}'::jsonb, 'a push that stored the same loss is skipped');
+SELECT is((SELECT array_agg(velocity_loss_pct ORDER BY id) FROM public.workout_sessions
+  WHERE user_id = '55200000-0000-4000-8000-000000000001'), ARRAY[0, 25, 140, NULL]::real[],
+  'the pushed loss is kept and the other session is restored');
 
 -- ---------------------------------------------------------------------------
 -- Ledger privacy
