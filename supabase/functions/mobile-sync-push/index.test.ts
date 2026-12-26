@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertThrows } from "jsr:@std/assert@1";
+import { assert, assertEquals, assertObjectMatch, assertThrows } from "jsr:@std/assert@1";
 import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import {
   parsePreferenceEnvelope,
@@ -1872,10 +1872,12 @@ for (const syncLwwEnabled of [false, true]) {
     assertEquals(args.p_completions, []);
     const repRows = args.p_rep_summaries as Record<string, unknown>[];
     const sampleRows = args.p_rep_telemetry as Record<string, unknown>[];
+    // Only the rows marked 1 are normalized (x10, stored as 2). The corrected
+    // session marker never reaches an unmarked child.
     assertEquals(repRows.map((r) => [r.id, r.metric_unit_version, r.rom_mm]),
-      reps.map((r) => [r.id, r.metric_unit_version ?? null, r.romMm]));
+      reps.map((r, i) => [r.id, [2, null, 2, null][i], [120, 12, 12, 12][i]]));
     assertEquals(sampleRows.map((s) => [s.id, s.metric_unit_version, s.position_mm]),
-      samples.map((s) => [s.id, s.metric_unit_version ?? null, s.positionMm]));
+      samples.map((s, i) => [s.id, [null, 2, null, 2][i], [7, 7, 7, 70][i]]));
   });
 }
 
@@ -1905,9 +1907,49 @@ for (const syncLwwEnabled of [false, true]) {
       : harness.adminWritePayloads.find((call) => call.table === "workout_sessions" && call.method === "upsert")?.payload;
     assert(rows, "parent write must execute");
     assertEquals((rows as Record<string, unknown>[]).map((r) => [r.avg_velocity_mps, r.metric_unit_version]),
-      [[0.1, null], [0.1, null], [0.1, 1], [0.1, 2]]);
+      [[0.1, null], [0.1, null], [1, 2], [0.1, 2]]);
   });
 }
+
+Deno.test("issue 552: a legacy row scales only velocity, ROM, position and paired power", async () => {
+  const { body, session, reps, samples } = mixedMetricUnitBody();
+  Object.assign(session, {
+    metric_unit_version: 1, avgVelocityMps: 0.07, velocityLossPct: -12,
+    peakForceN: 900, heaviestLiftKg: 40, avgAsymmetryPct: 3, totalVolume: 800,
+  });
+  const forces = { meanForceN: 200, peakForceN: 300, leftForceAvg: 90, rightForceAvg: 110, asymmetryPct: 4, tutMs: 2500 };
+  Object.assign(reps[0], forces, {
+    meanVelocityMps: 0.05, peakVelocityMps: 0.07, romMm: 41.7,
+    powerMethod: "PAIRED_CABLE_WORK_V1", powerWatts: 11, peakPowerWatts: 15,
+  });
+  Object.assign(reps[1], forces, {
+    metric_unit_version: 1, powerMethod: "UNAVAILABLE", powerWatts: null, peakPowerWatts: null,
+  });
+  Object.assign(samples[0], { metric_unit_version: 1, forceN: 210, velocityMps: -0.05, positionMm: null });
+  const harness = makeHarness(undefined, { syncLwwEnabled: true });
+  const response = await harness.handler(requestFromBody(body));
+  assertEquals(response.status, 200);
+  const rpc = (name: string) => harness.adminRpcCalls.find((call) => call.name === name)?.args;
+  const parent = (rpc("upsert_workout_session_lww")?.p_rows as Record<string, unknown>[])[0];
+  assertObjectMatch(parent, {
+    metric_unit_version: 2, avg_velocity_mps: 0.7, velocity_loss_pct: 0,
+    peak_force_n: 900, heaviest_lift_kg: 40, avg_asymmetry_pct: 3, total_volume: 800,
+  });
+  const children = rpc("replace_session_children_checked");
+  const storedForces = { mean_force_n: 200, peak_force_n: 300, left_force_avg: 90, right_force_avg: 110, asymmetry_pct: 4, tut_ms: 2500 };
+  const [paired, unavailable] = children?.p_rep_summaries as Record<string, unknown>[];
+  assertObjectMatch(paired, {
+    ...storedForces, metric_unit_version: 2, mean_velocity_mps: 0.5, peak_velocity_mps: 0.7,
+    rom_mm: 417, power_watts: 110, peak_power_watts: 150,
+  });
+  assertObjectMatch(unavailable, {
+    ...storedForces, metric_unit_version: 2, power_method: "UNAVAILABLE", power_watts: null, peak_power_watts: null,
+  });
+  const [sample] = children?.p_rep_telemetry as Record<string, unknown>[];
+  assertObjectMatch(sample, {
+    metric_unit_version: 2, force_n: 210, velocity_mps: -0.5, position_mm: null, timestamp_ms: 0,
+  });
+});
 
 function assertStoppedAtSubscriptionGate(harness: PushHarness): void {
   assertEquals(harness.adminConstructionCount.value, 1);
@@ -7756,6 +7798,93 @@ Deno.test({
           firstBySet[first.setIds[i]],
         );
       }
+    } finally {
+      await cleanupLocalIntegrationFixture(fixture);
+    }
+  },
+});
+
+Deno.test({
+  name:
+    `integration: issue 552 (LWW=${SYNC_LWW_ENABLED}) a late legacy push is normalized once, however often it is retried`,
+  ignore: localIntegrationEnvironment === null,
+  fn: async () => {
+    const fixture = await createLocalIntegrationFixture();
+    try {
+      const subscription = await fixture.admin.from("subscriptions").insert({
+        user_id: fixture.ownerId, tier: "INFERNO", status: "active",
+        current_period_end: new Date(Date.now() + 86_400_000).toISOString(),
+      });
+      if (subscription.error) throw new Error("subscription fixture creation failed");
+      const sessionId = crypto.randomUUID();
+      const exerciseId = crypto.randomUUID();
+      const setId = crypto.randomUUID();
+      const repId = crypto.randomUUID();
+      const sampleIds = [crypto.randomUUID(), crypto.randomUUID()];
+      const push = (marker: { metric_unit_version?: number }, updatedAt: string, velocity: number) => ({
+        ...validPushBody(),
+        profileId: fixture.profileId,
+        sessions: [{
+          id: sessionId, userId: fixture.ownerId, name: "Legacy", ...marker,
+          startedAt: "2026-09-18T10:00:00.000Z", updatedAt,
+          avgVelocityMps: velocity, velocityLossPct: -12,
+          exercises: [{
+            id: exerciseId, sessionId, exerciseId: null, name: "Issue 552 row", orderIndex: 0,
+            sets: [{
+              id: setId, exerciseId, setNumber: 1, actualReps: 1, weightKg: 20,
+              repSummaries: [{
+                id: repId, setId, repNumber: 1, ...marker, romMm: 41.7,
+                meanVelocityMps: velocity, peakVelocityMps: 0.09, meanForceN: 200, powerMethod: "UNAVAILABLE",
+              }],
+            }],
+          }],
+        }],
+        // One marked and one unmarked sample: the unmarked one is never scaled.
+        telemetry: sampleIds.map((id, i) => ({
+          id, setId, timestampMs: i, ...(i === 0 ? marker : {}),
+          velocityMps: velocity, positionMm: 5, forceN: 100, cable: "A",
+        })),
+      });
+      const stored = async () => {
+        const read = async (table: string, columns: string, key: string, value: string, order: string) => {
+          const { data, error } = await fixture.admin.from(table).select(columns).eq(key, value).order(order);
+          if (error) throw new Error(`${table} read failed`);
+          return data as unknown;
+        };
+        return {
+          session: await read("workout_sessions", "avg_velocity_mps,velocity_loss_pct,metric_unit_version", "id", sessionId, "id"),
+          reps: await read("rep_summaries", "mean_velocity_mps,peak_velocity_mps,rom_mm,mean_force_n,power_watts,metric_unit_version", "set_id", setId, "id"),
+          samples: await read("rep_telemetry", "velocity_mps,position_mm,force_n,metric_unit_version", "set_id", setId, "timestamp_ms"),
+        };
+      };
+      const expected = (velocity: number, raw: number) => ({
+        session: [{ avg_velocity_mps: velocity, velocity_loss_pct: 0, metric_unit_version: 2 }],
+        reps: [{ mean_velocity_mps: velocity, peak_velocity_mps: 0.9, rom_mm: 417, mean_force_n: 200, power_watts: null, metric_unit_version: 2 }],
+        samples: [
+          { velocity_mps: velocity, position_mm: 50, force_n: 100, metric_unit_version: 2 },
+          { velocity_mps: raw, position_mm: 5, force_n: 100, metric_unit_version: null },
+        ],
+      });
+      const handler = makeRealSqlPushHandler(fixture);
+      const send = async (body: Record<string, unknown>) => {
+        const response = await handler(requestFromBody(body));
+        assertEquals(response.status, 200, await response.text());
+      };
+      const legacy = push({ metric_unit_version: 1 }, "2026-09-18T12:00:00.000Z", 0.07);
+      await send(legacy);
+      assertEquals(await stored(), expected(0.7, 0.07));
+      await send(legacy);
+      assertEquals(await stored(), expected(0.7, 0.07));
+
+      // A stale retry is refused under last-write-wins. Without that gate it is
+      // stored, but derived from its own payload and never from the stored 0.7.
+      await send(push({ metric_unit_version: 1 }, "2026-09-18T11:00:00.000Z", 0.03));
+      assertEquals(await stored(), SYNC_LWW_ENABLED ? expected(0.7, 0.07) : expected(0.3, 0.03));
+
+      // An unmarked retry keeps the normalized values with their marker.
+      await send(legacy);
+      await send(push({}, "2026-09-18T13:00:00.000Z", 0.07));
+      assertEquals(await stored(), expected(0.7, 0.07));
     } finally {
       await cleanupLocalIntegrationFixture(fixture);
     }

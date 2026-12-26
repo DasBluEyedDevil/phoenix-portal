@@ -40,6 +40,11 @@ import {
   resolveDropSetUpsertFields,
 } from '../_shared/dropSetUpsert.ts';
 import { buildExerciseProgressRows } from '../_shared/exerciseProgressRows.ts';
+import {
+  boundVelocityLossPct,
+  normalizeLegacyMetric,
+  storedMetricUnitVersion,
+} from '../_shared/metricUnits.ts';
 import { syncBroadcastTopic } from '../_shared/syncBroadcast.ts';
 import { DEFAULT_WIRE_MODE } from '../_shared/workoutModes.ts';
 import {
@@ -2540,12 +2545,13 @@ async function mobileSyncPushHandler(
         workout_mode: s.workoutMode,
         routine_session_id: s.routineSessionId,
         notes: s.notes,
-        metric_unit_version: s.metric_unit_version ?? null,
+        // #552: a row marked legacy is normalized here, from this payload only.
+        metric_unit_version: storedMetricUnitVersion(s.metric_unit_version),
         child_write_token: parentWriteToken,
         // Session enrichment (GAPs 3-6) — null-safe for older mobile clients
-        avg_velocity_mps: s.avgVelocityMps ?? null,
+        avg_velocity_mps: normalizeLegacyMetric(s.avgVelocityMps, s.metric_unit_version) ?? null,
         avg_asymmetry_pct: s.avgAsymmetryPct ?? null,
-        velocity_loss_pct: s.velocityLossPct ?? null,
+        velocity_loss_pct: boundVelocityLossPct(s.velocityLossPct),
         dominant_side: s.dominantSide ?? null,
         strength_profile: s.strengthProfile ?? null,
         form_score: s.formScore ?? null,
@@ -2726,15 +2732,16 @@ async function mobileSyncPushHandler(
                 set_id: r.setId,
                 user_id: userId,
                 rep_number: r.repNumber,
-                metric_unit_version: r.metric_unit_version ?? null,
-                mean_velocity_mps: r.meanVelocityMps,
-                peak_velocity_mps: r.peakVelocityMps,
+                metric_unit_version: storedMetricUnitVersion(r.metric_unit_version),
+                mean_velocity_mps: normalizeLegacyMetric(r.meanVelocityMps, r.metric_unit_version),
+                peak_velocity_mps: normalizeLegacyMetric(r.peakVelocityMps, r.metric_unit_version),
                 mean_force_n: r.meanForceN,
                 peak_force_n: r.peakForceN,
-                power_watts: r.powerWatts,
-                peak_power_watts: r.peakPowerWatts,
+                // Non-null only for PAIRED_CABLE_WORK_V1 (pushPayloadSchema).
+                power_watts: normalizeLegacyMetric(r.powerWatts, r.metric_unit_version),
+                peak_power_watts: normalizeLegacyMetric(r.peakPowerWatts, r.metric_unit_version),
                 power_method: r.powerMethod,
-                rom_mm: r.romMm,
+                rom_mm: normalizeLegacyMetric(r.romMm, r.metric_unit_version),
                 tut_ms: r.tutMs,
                 left_force_avg: r.leftForceAvg,
                 right_force_avg: r.rightForceAvg,
@@ -2773,10 +2780,10 @@ async function mobileSyncPushHandler(
           set_id: t.setId,
           user_id: userId,
           timestamp_ms: t.timestampMs,
-          metric_unit_version: t.metric_unit_version ?? null,
+          metric_unit_version: storedMetricUnitVersion(t.metric_unit_version),
           force_n: t.forceN,
-          velocity_mps: t.velocityMps,
-          position_mm: t.positionMm,
+          velocity_mps: normalizeLegacyMetric(t.velocityMps, t.metric_unit_version),
+          position_mm: normalizeLegacyMetric(t.positionMm, t.metric_unit_version),
           // cable stored canonically as "A" | "B" from BLE. Do not translate
           // here. Audit item #4 (2026-04-19).
           cable: t.cable,
